@@ -146,7 +146,7 @@ Host mode on Docker Desktop requires host networking enabled. Bridge mode automa
 
 OpenShell discovers Docker's host address automatically in bridge mode. Set `host_gateway_ip` only to override discovery.
 
-The sandbox must pass its Landlock and seccomp qualification in either network mode. For GPU sandboxes, configure Docker CDI before starting the gateway.
+The sandbox must pass its seccomp qualification in either network mode. OpenShell measures Landlock availability at qualification and enforces it at startup, according to the policy's Landlock compatibility mode. For GPU sandboxes, configure Docker CDI before starting the gateway.
 
 ### Docker Corporate Proxy Egress
 

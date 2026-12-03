@@ -106,11 +106,14 @@ a GPU and does not grant general write access to `/proc`.
 
 ### Protected Paths
 
-On Docker, Podman, Kubernetes, and VM sandboxes, a mandatory Landlock baseline
-protects the private `/.openshell` directory and requires Landlock ABI v3. Your
-filesystem policy is applied on top of that baseline and can narrow access, but
-it cannot expose `/.openshell`. The `best_effort` compatibility setting does not
-disable this protection or allow a kernel without ABI v3.
+On Docker, Podman, Kubernetes, and VM sandboxes, a Landlock baseline protects
+the private `/.openshell` directory. Your filesystem policy is applied on top
+of that baseline and can narrow access, but it cannot expose `/.openshell`.
+OpenShell builds and enforces the baseline whenever the kernel provides a
+working Landlock ABI v3 or later. Under the default `best_effort` setting, the
+sandbox starts on a kernel that cannot build the baseline and records the
+reduced confinement as high-severity findings; `hard_requirement` fails
+startup instead.
 
 ## Inspect the Selected Policy
 

@@ -16,14 +16,18 @@ added Linux capability.
 <Warning>
 Verify that the selected OpenShift runtime profile permits an unprivileged
 process to install a nested seccomp user-notification filter and use Landlock.
-OpenShell fails sandbox startup when either capability-free runtime probe fails.
+OpenShell fails sandbox startup when the seccomp probe fails; a degraded
+Landlock probe runs the sandbox without Landlock confinement under the
+policy's `landlock.compatibility` setting.
 </Warning>
 
 ## Node kernel
 
-OpenShell requires OpenShift 4.19 or later. The RHCOS kernels in OpenShift 4.16
-through 4.18 (RHEL 9.4, 5.14.0-427) are built without Landlock, so sandbox
-startup fails its Landlock probe on those releases.
+OpenShell requires OpenShift 4.19 or later. OpenShift 4.16 through 4.18
+(RHEL 9.4, 5.14.0-427) uses RHCOS kernels that do not include Landlock. A
+`hard_requirement` sandbox fails to start on those releases. A sandbox with the
+default `best_effort` setting starts on those releases without the Landlock
+baseline and records the reduced confinement as high-severity findings.
 
 ## Prerequisites
 

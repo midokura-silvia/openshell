@@ -82,10 +82,20 @@ They differ when Landlock fails to build or enforce the policy's rules:
 | `best_effort` | The sandbox runs without the filesystem rules and logs a high-severity finding. |
 | `hard_requirement` | The sandbox fails to start. |
 
-In either mode, a sandbox requires a kernel with Landlock ABI v3 or later. On an
-older kernel, startup fails with an error that names the required and detected
-ABI. The sandbox log's `Landlock ruleset built` event reports how many paths
-were applied and skipped.
+They also differ when the runtime kernel does not provide Landlock:
+
+| Value | Behavior |
+|---|---|
+| `best_effort` | The sandbox starts without the Landlock filesystem restrictions and logs high-severity findings for the reduced confinement. |
+| `hard_requirement` | Startup fails with an error that names the required and detected Landlock ABI. |
+
+`hard_requirement` requires Landlock ABI v3 or later (Linux 6.2+) and a
+runtime that proves it denies an adjacent path. `best_effort` accepts a
+measured ABI below v3, including the absent state. Both modes fail startup on
+a kernel that reports ABI v3 or later but fails the deny probe. On a kernel
+with a working Landlock ABI v3 or later, both modes build and enforce the same
+rulesets. The sandbox log's `Landlock ruleset built` event reports how many
+paths were applied and skipped.
 
 ## Process
 
