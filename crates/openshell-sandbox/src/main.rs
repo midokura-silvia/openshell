@@ -17,6 +17,8 @@ use miette::{IntoDiagnostic, Result};
 #[cfg(target_os = "linux")]
 use openshell_ocsf::OcsfShorthandLayer;
 #[cfg(target_os = "linux")]
+use tracing::warn;
+#[cfg(target_os = "linux")]
 use tracing_subscriber::EnvFilter;
 #[cfg(target_os = "linux")]
 use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
@@ -92,6 +94,9 @@ struct QualificationReport {
     sandbox_dumpable: bool,
     child_dumpable: bool,
     child_core_limit_zero: bool,
+    /// The kernel can build the same-UID self-protection baseline
+    /// (Landlock ABI v3 or newer). The bound policy's compatibility mode
+    /// decides whether the baseline is enforced at attach.
     same_uid_self_protection: bool,
     landlock_abi: u32,
     landlock_allow_deny: bool,
@@ -159,11 +164,33 @@ fn qualify_runtime() -> Result<(openshell_sandbox::RuntimeQualification, Qualifi
     // broker is intentionally nondumpable, so that fallback is inaccessible
     // even though /proc/<dumpable-child>/mem remains available to mediation.
     let task_memory_copy = true;
-    // Check the ABI first: on an older kernel the allow/deny probe would fail
-    // with an opaque ruleset error instead of naming the ABI it needs.
-    let landlock_abi =
-        openshell_sandbox::sandbox::linux::require_landlock_abi().wrap_err("Landlock ABI probe")?;
-    probe_landlock_allow_deny().wrap_err("Landlock allow/deny probe")?;
+    // Landlock is measured here, not required: the bound policy's
+    // `landlock.compatibility` decides whether the measured state admits the
+    // sandbox, and that policy arrives only at attach. Record the measured
+    // ABI — `0` for the absent state — and run the behavioral allow/deny
+    // probe only where a v3 ruleset can be built. A runtime at or above the
+    // floor must still prove that it actually denies; below it the state is
+    // measured but not proven, and the host-side confirmation gate decides
+    // admissibility per mode.
+    let landlock_availability = openshell_sandbox::sandbox::linux::probe_availability();
+    let landlock_abi = match landlock_availability {
+        openshell_sandbox::sandbox::linux::LandlockAvailability::Available { abi } => {
+            // probe_availability clamps the ABI to a non-negative i32.
+            abi.cast_unsigned()
+        }
+        _ => 0,
+    };
+    let landlock_allow_deny =
+        landlock_abi >= openshell_sandbox_backend::boundary_protocol::REQUIRED_LANDLOCK_ABI;
+    if landlock_allow_deny {
+        probe_landlock_allow_deny().wrap_err("Landlock allow/deny probe")?;
+    } else {
+        warn!(
+            "Landlock measured below the v{floor} floor: {landlock_availability}. The \
+             bound policy's landlock.compatibility mode decides admissibility at attach.",
+            floor = openshell_sandbox_backend::boundary_protocol::REQUIRED_LANDLOCK_ABI
+        );
+    }
     let notification = openshell_sandbox::linux::seccomp_notify::probe_notification_api()
         .into_diagnostic()
         .wrap_err("seccomp notification probe")?;
@@ -188,9 +215,10 @@ fn qualify_runtime() -> Result<(openshell_sandbox::RuntimeQualification, Qualifi
         sandbox_dumpable: false,
         child_dumpable: true,
         child_core_limit_zero: true,
-        same_uid_self_protection: true,
+        same_uid_self_protection: landlock_abi
+            >= openshell_sandbox_backend::boundary_protocol::REQUIRED_LANDLOCK_ABI,
         landlock_abi,
-        landlock_allow_deny: true,
+        landlock_allow_deny,
         seccomp_notification: notification.notification_round_trip(),
         seccomp_addfd_send: notification.addfd_send(),
         task_memory_copy,
@@ -214,7 +242,7 @@ fn qualify_runtime() -> Result<(openshell_sandbox::RuntimeQualification, Qualifi
             task_memory_read: task_memory_copy,
         },
         landlock_abi,
-        landlock_allow_deny: true,
+        landlock_allow_deny,
         udp_dns_round_trip: true,
         tcp_dns_round_trip: true,
         tcp_allow_round_trip: true,

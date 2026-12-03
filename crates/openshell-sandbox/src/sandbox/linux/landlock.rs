@@ -73,13 +73,16 @@ pub fn probe_availability() -> LandlockAvailability {
     }
 }
 
-/// Lowest Landlock ABI the mandatory baseline accepts (matches [`ABI::V3`]).
+/// Lowest Landlock ABI the same-UID self-protection baseline accepts
+/// (matches [`ABI::V3`]).
 /// ABI v3, introduced in Linux 6.2, adds pathname truncation.
 const REQUIRED_ABI: i32 = 3;
 
 fn check_abi(availability: &LandlockAvailability) -> Result<u32> {
     match availability {
-        LandlockAvailability::Available { abi } if *abi >= REQUIRED_ABI => Ok(abi.unsigned_abs()),
+        // The guard ensures a non-negative ABI.
+        // The guard establishes a non-negative ABI.
+        LandlockAvailability::Available { abi } if *abi >= REQUIRED_ABI => Ok(abi.cast_unsigned()),
         _ => Err(miette::miette!(
             "Landlock ABI v{REQUIRED_ABI} or newer (Linux 6.2+) is required, but Landlock is {availability}"
         )),
@@ -87,7 +90,7 @@ fn check_abi(availability: &LandlockAvailability) -> Result<u32> {
 }
 
 /// Probe the kernel and fail, naming the required and detected ABI, unless it
-/// supports the mandatory baseline. Returns the detected ABI.
+/// supports the same-UID self-protection baseline. Returns the detected ABI.
 pub fn require_abi() -> Result<u32> {
     check_abi(&probe_availability())
 }
@@ -134,49 +137,146 @@ pub fn prepare_current_user(
     prepare_with_path_open_mode(policy, workdir, PathOpenMode::CurrentUser)
 }
 
-/// Build the mandatory same-UID self-protection baseline.
+/// Build the same-UID self-protection baseline.
 ///
 /// Landlock is allow-list only. Granting `/` would also grant the protected
 /// `/.openshell` subtree, so enumerate the root's children and omit that one
 /// hierarchy. Entries the final UID cannot open are already inaccessible and
 /// are safely omitted by [`PathOpenMode::CurrentUser`].
-pub fn prepare_capability_free_baseline() -> Result<PreparedRuleset> {
-    prepare_capability_free_baseline_at(Path::new("/"))
+///
+/// In `hard_requirement` mode the baseline must be established: an absent or
+/// insufficient Landlock ABI is a hard error. In `best_effort` mode a
+/// baseline that cannot be established — Landlock absent, or a runtime whose
+/// Landlock ABI cannot build the v3 ruleset — is recorded as a
+/// reduced-confinement finding and `None` is returned, so the spawn
+/// continues without the baseline.
+pub fn prepare_capability_free_baseline(policy: &SandboxPolicy) -> Result<Option<PreparedRuleset>> {
+    prepare_capability_free_baseline_at(policy, Path::new("/"))
 }
 
-fn prepare_capability_free_baseline_at(root: &Path) -> Result<PreparedRuleset> {
+fn prepare_capability_free_baseline_at(
+    policy: &SandboxPolicy,
+    root: &Path,
+) -> Result<Option<PreparedRuleset>> {
     // Unlike optional filesystem policy, self-protection must cover pathname
-    // truncation as well as opens. Never silently downgrade this ABI requirement.
-    require_abi()?;
-    let abi = ABI::V3;
-    let access = AccessFs::from_all(abi);
-    let mut ruleset = Ruleset::default()
-        .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(access)
-        .into_diagnostic()?
-        .create()
-        .into_diagnostic()?;
-    let mut usable_entries = 0;
-    // Consume the lazy iterator directly so each path descriptor is added and
-    // dropped before the next root entry is opened. Images can contain
-    // thousands of root entries while the boundary has a 1,024-FD limit.
-    for entry in capability_free_baseline_entries(root)? {
-        let (_, fd) = entry?;
-        usable_entries += 1;
-        let allowed = access_for_path_fd(&fd, access, abi)?;
-        ruleset = ruleset
-            .add_rule(PathBeneath::new(fd, allowed))
+    // truncation as well as opens.
+    let build = || -> Result<PreparedRuleset> {
+        let abi = ABI::V3;
+        let access = AccessFs::from_all(abi);
+        let mut ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(access)
+            .into_diagnostic()?
+            .create()
             .into_diagnostic()?;
+        let mut usable_entries = 0;
+        // Consume the lazy iterator directly so each path descriptor is added
+        // and dropped before the next root entry is opened. Images can
+        // contain thousands of root entries while the boundary has a 1,024-FD
+        // limit.
+        for entry in capability_free_baseline_entries(root)? {
+            let (_, fd) = entry?;
+            usable_entries += 1;
+            let allowed = access_for_path_fd(&fd, access, abi)?;
+            ruleset = ruleset
+                .add_rule(PathBeneath::new(fd, allowed))
+                .into_diagnostic()?;
+        }
+        if usable_entries == 0 {
+            return Err(miette::miette!(
+                "capability-free Landlock baseline found no usable root entries"
+            ));
+        }
+        Ok(PreparedRuleset {
+            ruleset,
+            compatibility: LandlockCompatibility::HardRequirement,
+        })
+    };
+
+    match policy.landlock.compatibility {
+        LandlockCompatibility::HardRequirement => {
+            // Never silently downgrade this ABI requirement.
+            require_abi()?;
+            build().map(Some)
+        }
+        LandlockCompatibility::BestEffort => {
+            // Probe first so an absent Landlock reports its reason instead of
+            // a ruleset build failure.
+            let availability = probe_availability();
+            if !matches!(availability, LandlockAvailability::Available { .. }) {
+                emit_baseline_degraded(&format!("Landlock is {availability}"));
+                return Ok(None);
+            }
+            match build() {
+                Ok(prepared) => Ok(Some(prepared)),
+                Err(error) => {
+                    emit_baseline_degraded(&error.to_string());
+                    Ok(None)
+                }
+            }
+        }
     }
-    if usable_entries == 0 {
-        return Err(miette::miette!(
-            "capability-free Landlock baseline found no usable root entries"
-        ));
-    }
-    Ok(PreparedRuleset {
-        ruleset,
-        compatibility: LandlockCompatibility::HardRequirement,
-    })
+}
+
+/// Record a `best_effort` baseline that could not be established.
+///
+/// The spawn continues without the same-UID self-protection baseline; this
+/// finding is the auditable record of the reduced confinement.
+fn emit_baseline_degraded(detail: &str) {
+    // The full error chain can span lines; the message keeps the first
+    // line, the description keeps the full detail.
+    let short = detail.lines().next().unwrap_or(detail);
+    openshell_ocsf::ocsf_emit!(
+        openshell_ocsf::DetectionFindingBuilder::new(openshell_ocsf::ctx::ctx())
+            .activity(openshell_ocsf::ActivityId::Open)
+            .severity(openshell_ocsf::SeverityId::High)
+            .confidence(openshell_ocsf::ConfidenceId::High)
+            .is_alert(true)
+            .finding_info(
+                openshell_ocsf::FindingInfo::new(
+                    "landlock-baseline-unavailable",
+                    "Landlock Self-Protection Baseline Unavailable",
+                )
+                .with_desc(&format!(
+                    "Running WITHOUT the same-UID self-protection baseline: {detail}. \
+                     Set landlock.compatibility to 'hard_requirement' to make this fatal."
+                )),
+            )
+            .message(format!(
+                "Landlock self-protection baseline unavailable: {short}"
+            ))
+            .build()
+    );
+}
+
+/// Record a `best_effort` ruleset built below the v3 floor, which applies
+/// the granted paths without pathname truncation protection.
+///
+/// The ruleset still confines file opens; this finding is the auditable
+/// record that truncation of open files is not protected.
+fn emit_ruleset_degraded(abi: i32) {
+    openshell_ocsf::ocsf_emit!(
+        openshell_ocsf::DetectionFindingBuilder::new(openshell_ocsf::ctx::ctx())
+            .activity(openshell_ocsf::ActivityId::Open)
+            .severity(openshell_ocsf::SeverityId::High)
+            .confidence(openshell_ocsf::ConfidenceId::High)
+            .is_alert(true)
+            .finding_info(
+                openshell_ocsf::FindingInfo::new(
+                    "landlock-truncation-unavailable",
+                    "Landlock Pathname Truncation Protection Unavailable",
+                )
+                .with_desc(&format!(
+                    "Running WITHOUT pathname truncation protection: the measured Landlock \
+                     ABI is v{abi}, below the v{REQUIRED_ABI} floor. Set \
+                     landlock.compatibility to 'hard_requirement' to make this fatal."
+                )),
+            )
+            .message(format!(
+                "Landlock pathname truncation protection unavailable [abi:v{abi}]"
+            ))
+            .build()
+    );
 }
 
 fn capability_free_baseline_entries(
@@ -306,9 +406,10 @@ fn prepare_with_path_open_mode(
     }
 
     let total_paths = read_only.len() + read_write.len();
-    // Read-only policy must also deny pathname truncation. The mandatory
-    // baseline already qualifies ABI v3; optional best-effort policy keeps its
-    // independent compatibility behavior for other callers.
+    // Read-only policy must also deny pathname truncation, which requires
+    // ABI v3. `hard_requirement` establishes that floor before this build;
+    // a `best_effort` build below the floor still applies the granted paths
+    // and records the missing truncation protection as a finding below.
     let abi = ABI::V3;
     openshell_ocsf::ocsf_emit!(
         openshell_ocsf::ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
@@ -383,7 +484,17 @@ fn prepare_with_path_open_mode(
     })();
 
     match result {
-        Ok(prepared) => Ok(Some(prepared)),
+        Ok(prepared) => {
+            // A best_effort ruleset built below the v3 floor keeps the
+            // granted paths but drops pathname truncation protection.
+            if matches!(compatibility, LandlockCompatibility::BestEffort)
+                && let LandlockAvailability::Available { abi } = availability
+                && abi < REQUIRED_ABI
+            {
+                emit_ruleset_degraded(abi);
+            }
+            Ok(Some(prepared))
+        }
         Err(err) => {
             if matches!(compatibility, LandlockCompatibility::BestEffort) {
                 openshell_ocsf::ocsf_emit!(
@@ -1103,8 +1214,10 @@ mod tests {
         // to release each entry after adding its rule instead of collecting FDs.
         nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE, 64, 64)
             .expect("lower child descriptor limit");
-        let _prepared = prepare_capability_free_baseline_at(root.path())
-            .expect("prepare 128 baseline entries with a 64-descriptor limit");
+        let policy = hard_requirement_policy(Vec::new(), Vec::new());
+        let _prepared = prepare_capability_free_baseline_at(&policy, root.path())
+            .expect("prepare 128 baseline entries with a 64-descriptor limit")
+            .expect("hard_requirement baseline builds");
     }
 
     #[test]
@@ -1122,9 +1235,15 @@ mod tests {
         std::os::unix::fs::symlink(root.path(), root.path().join("root-alias")).unwrap();
         std::os::unix::fs::symlink(&private, root.path().join("private-alias")).unwrap();
         let path = root.path().to_path_buf();
+        let policy = hard_requirement_policy(Vec::new(), Vec::new());
         std::thread::spawn(move || {
             assert!(matches!(
-                enforce(prepare_capability_free_baseline_at(&path).unwrap()).unwrap(),
+                enforce(
+                    prepare_capability_free_baseline_at(&policy, &path)
+                        .unwrap()
+                        .unwrap()
+                )
+                .unwrap(),
                 LandlockOutcome::Enforced
             ));
             assert_eq!(
@@ -1485,6 +1604,49 @@ mod tests {
     fn classify_unknown_error() {
         let err = std::io::Error::from_raw_os_error(libc::EIO);
         assert_eq!(classify_io_error(&err), "unexpected error");
+    }
+
+    #[test]
+    fn emit_baseline_degraded_records_the_reduced_confinement_finding() {
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let _guard = capture.install();
+        emit_baseline_degraded(
+            "Landlock is not enabled (Landlock built into kernel but not in active LSM list)",
+        );
+        let events = capture.events();
+        assert_eq!(events.len(), 1, "expected exactly one finding");
+        let openshell_ocsf::OcsfEvent::DetectionFinding(finding) = &events[0] else {
+            panic!("expected a DetectionFinding, got {events:?}");
+        };
+        assert_eq!(finding.finding_info.uid, "landlock-baseline-unavailable");
+        assert_eq!(finding.base.severity, openshell_ocsf::SeverityId::High);
+        assert_eq!(finding.is_alert, Some(true));
+        // The message keeps the single-line cause; the description keeps
+        // the full detail.
+        assert!(finding.base.message.as_deref().is_some_and(|message| {
+            message.starts_with(
+                "Landlock self-protection baseline unavailable: Landlock is not enabled",
+            ) && message.ends_with("(Landlock built into kernel but not in active LSM list)")
+        }));
+    }
+
+    #[test]
+    fn emit_ruleset_degraded_records_the_truncation_finding() {
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let _guard = capture.install();
+        emit_ruleset_degraded(2);
+        let events = capture.events();
+        assert_eq!(events.len(), 1, "expected exactly one finding");
+        let openshell_ocsf::OcsfEvent::DetectionFinding(finding) = &events[0] else {
+            panic!("expected a DetectionFinding, got {events:?}");
+        };
+        assert_eq!(finding.finding_info.uid, "landlock-truncation-unavailable");
+        assert_eq!(finding.base.severity, openshell_ocsf::SeverityId::High);
+        assert_eq!(finding.is_alert, Some(true));
+        assert_eq!(
+            finding.base.message.as_deref(),
+            Some("Landlock pathname truncation protection unavailable [abi:v2]")
+        );
     }
 
     #[test]

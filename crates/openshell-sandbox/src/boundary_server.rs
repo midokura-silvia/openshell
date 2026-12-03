@@ -78,11 +78,12 @@ mod linux {
         AgentSpecWire, BOUNDARY_CONNECTION_WINDOW_BYTES, BOUNDARY_MAX_CONCURRENT_STREAMS,
         BOUNDARY_STREAM_WINDOW_BYTES, BinaryIdentityWire, BoundaryConfig, BoundaryErrorKind,
         BoundaryListener as BoundaryListenerConfig, DnsQueryResultWire, ExecSpecWire,
-        ExitStatusWire, MediationTimingWire, NativeLinuxSandboxAuditEvidence, OutputWindowWire,
-        ProcessKindWire, ProcessSnapshotWire, Request, RequestEnvelope, Response, ResponseEnvelope,
-        STREAM_EXIT, STREAM_NETWORK_DECISION, STREAM_STDERR, STREAM_STDIN, STREAM_STDIN_CLOSED,
-        STREAM_STDOUT, SandboxPolicyWire, SessionSnapshotWire, SignalWire, encode_frame,
-        read_frame, read_stream_frame, unix_time_millis, validate_resource_claims, write_frame,
+        ExitStatusWire, LandlockCompatibilityWire, MediationTimingWire,
+        NativeLinuxSandboxAuditEvidence, OutputWindowWire, ProcessKindWire, ProcessSnapshotWire,
+        REQUIRED_LANDLOCK_ABI, Request, RequestEnvelope, Response, ResponseEnvelope, STREAM_EXIT,
+        STREAM_NETWORK_DECISION, STREAM_STDERR, STREAM_STDIN, STREAM_STDIN_CLOSED, STREAM_STDOUT,
+        SandboxPolicyWire, SessionSnapshotWire, SignalWire, encode_frame, read_frame,
+        read_stream_frame, unix_time_millis, validate_resource_claims, write_frame,
         write_stream_frame,
     };
 
@@ -3773,6 +3774,27 @@ mod linux {
             {
                 return guest_error(BoundaryErrorKind::Denied, error);
             }
+            // A first attach under hard_requirement must already be running
+            // with a proven Landlock posture: the measured ABI at or above
+            // the floor plus the passing behavioral allow/deny probe. A
+            // best_effort attach is admissible with a measured, unproven
+            // state; the host-side confirmation gate validates the evidence
+            // against that mode instead.
+            if !bound
+                && policy.landlock == LandlockCompatibilityWire::HardRequirement
+                && !(self.qualification.landlock_abi >= REQUIRED_LANDLOCK_ABI
+                    && self.qualification.landlock_allow_deny)
+            {
+                return guest_error(
+                    BoundaryErrorKind::Denied,
+                    format!(
+                        "hard_requirement requires Landlock ABI v{REQUIRED_LANDLOCK_ABI} or \
+                         newer with a passing behavioral allow/deny probe; the runtime \
+                         measures ABI v{} with the allow/deny probe passed: {}",
+                        self.qualification.landlock_abi, self.qualification.landlock_allow_deny
+                    ),
+                );
+            }
             let accepted = match &*state {
                 RuntimeState::AwaitingAttach => {
                     let prepared = match PreparedBoundary::establish(self.network_broker.clone()) {
@@ -7068,6 +7090,95 @@ mod linux {
             assert!(matches!(
                 boundary.attach(
                     vm_identity_test_policy(Some("sandbox"), Some("sandbox")),
+                    false
+                ),
+                Response::Attached { .. }
+            ));
+        }
+
+        fn landlock_mode_test_policy(mode: LandlockCompatibilityWire) -> SandboxPolicyWire {
+            let mut policy = vm_identity_test_policy(None, None);
+            policy.landlock = mode;
+            policy
+        }
+
+        #[test]
+        fn first_attach_landlock_gate_follows_the_compatibility_mode() {
+            // A runtime whose measured Landlock state is absent: the
+            // pre-policy qualification records it instead of aborting, so
+            // the bound policy's mode decides at the first attach.
+            let (_runtime, mut boundary) = vm_identity_test_runtime();
+            let mut qualification = test_runtime_qualification();
+            qualification.landlock_abi = 0;
+            qualification.landlock_allow_deny = false;
+            Arc::get_mut(&mut boundary)
+                .expect("test boundary has one owner")
+                .qualification = qualification;
+
+            let response = boundary.attach(
+                landlock_mode_test_policy(LandlockCompatibilityWire::HardRequirement),
+                false,
+            );
+            let Response::Error { kind, message } = response else {
+                panic!("unproven hard_requirement attach was accepted: {response:?}");
+            };
+            assert_eq!(kind, BoundaryErrorKind::Denied);
+            assert!(message.contains("hard_requirement"), "{message}");
+            // The denial must name the detected state, not only the floor.
+            assert!(message.contains("ABI v0"), "{message}");
+            assert!(matches!(
+                *lock(&boundary.state),
+                RuntimeState::AwaitingAttach
+            ));
+            assert!(lock(&boundary.attached_policy).is_none());
+
+            // best_effort attaches with the same measured state; the
+            // host-side confirmation gate validates the evidence later.
+            assert!(matches!(
+                boundary.attach(
+                    landlock_mode_test_policy(LandlockCompatibilityWire::BestEffort),
+                    false
+                ),
+                Response::Attached { .. }
+            ));
+        }
+
+        #[test]
+        fn first_attach_rejects_unproven_hard_requirement_at_the_floor() {
+            // A runtime reporting ABI at or above the floor without a
+            // passing behavioral probe: the state is measured but not
+            // proven, so the hard gate denies the attach.
+            let (_runtime, mut boundary) = vm_identity_test_runtime();
+            let mut qualification = test_runtime_qualification();
+            qualification.landlock_abi = 6;
+            qualification.landlock_allow_deny = false;
+            Arc::get_mut(&mut boundary)
+                .expect("test boundary has one owner")
+                .qualification = qualification;
+
+            let response = boundary.attach(
+                landlock_mode_test_policy(LandlockCompatibilityWire::HardRequirement),
+                false,
+            );
+            let Response::Error { kind, message } = response else {
+                panic!("unproven at-floor hard_requirement attach was accepted: {response:?}");
+            };
+            assert_eq!(kind, BoundaryErrorKind::Denied);
+            assert!(message.contains("ABI v6"), "{message}");
+            assert!(matches!(
+                *lock(&boundary.state),
+                RuntimeState::AwaitingAttach
+            ));
+        }
+
+        #[test]
+        fn first_attach_accepts_hard_requirement_with_proven_landlock() {
+            // test_runtime_qualification reports ABI v6 with a passing
+            // behavioral probe, so the hard gate admits the attach.
+            let (_runtime, boundary) = vm_identity_test_runtime();
+            assert!(matches!(
+                boundary.attach(
+                    landlock_mode_test_policy(LandlockCompatibilityWire::HardRequirement),
                     false
                 ),
                 Response::Attached { .. }

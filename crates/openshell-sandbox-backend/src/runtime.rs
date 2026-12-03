@@ -36,10 +36,11 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::boundary_protocol::{
     AgentSpecWire, DnsQueryResultWire, EXEC_REQUEST_RETRY_WINDOW, ExecSpecWire, ExitStatusWire,
-    MAX_CONTROL_FRAME_BYTES, Request, RequestEnvelope, Response, ResponseEnvelope, STREAM_EXIT,
-    STREAM_STDERR, STREAM_STDIN, STREAM_STDIN_CLOSED, STREAM_STDOUT, SandboxPolicyWire,
-    SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport, SignalWire, decode_frame,
-    encode_frame, read_stream_frame, validate_resource_claims, write_stream_frame,
+    LandlockCompatibilityWire, MAX_CONTROL_FRAME_BYTES, Request, RequestEnvelope, Response,
+    ResponseEnvelope, STREAM_EXIT, STREAM_STDERR, STREAM_STDIN, STREAM_STDIN_CLOSED, STREAM_STDOUT,
+    SandboxPolicyWire, SandboxRuntimeDescriptor, SandboxTlsClientConfig, SandboxTransport,
+    SignalWire, decode_frame, encode_frame, read_stream_frame, validate_resource_claims,
+    write_stream_frame,
 };
 use crate::mediation::{self, DnsQueryWire, MediationFrame, MediationFrameKind};
 
@@ -587,6 +588,9 @@ impl OpenShellRuntimeBackend {
         client.recovery_timeout_secs = self.recovery_timeout_secs;
         let client = Arc::new(client);
         let policy = Box::new(SandboxPolicyWire::from(sandbox.policy.clone()));
+        // The attached policy's Landlock mode, captured before the takeover
+        // closure moves `policy`.
+        let attached_landlock = policy.landlock;
         let response = client
             .call_idempotent(Request::Attach {
                 supervisor_instance_id: client.supervisor_instance_id,
@@ -612,6 +616,12 @@ impl OpenShellRuntimeBackend {
             reattach_policy: snapshot.bound_policy.clone().unwrap_or(policy),
             processes: RecoveredProcesses::from_snapshot(&snapshot),
         });
+        // The confirmation gate validates the audit evidence against the
+        // bound policy's Landlock mode. On a takeover, the first attach's
+        // policy governs the running generation.
+        let landlock_compatibility = takeover.as_ref().map_or(attached_landlock, |takeover| {
+            takeover.reattach_policy.landlock
+        });
         Ok(Box::new(BoundBoundary {
             client: client.clone(),
             agent: sandbox.agent,
@@ -625,6 +635,7 @@ impl OpenShellRuntimeBackend {
             session_id,
             resource_claims,
             provisioning_evidence,
+            landlock_compatibility,
             takeover,
         }))
     }
@@ -772,6 +783,7 @@ pub struct BoundBoundary {
     session_id: openshell_core::SandboxSessionId,
     resource_claims: std::collections::BTreeMap<String, String>,
     provisioning_evidence: openshell_isolation_interface::contract::ProvisioningEvidence,
+    landlock_compatibility: LandlockCompatibilityWire,
     takeover: Option<RecoveredSession>,
 }
 
@@ -840,7 +852,10 @@ impl BoundBoundary {
             ));
         }
         if self.client.backend_name == crate::BACKEND_NAME {
-            crate::audit::validate_native_linux_audit(&confirmation.backend_audit)?;
+            crate::audit::validate_native_linux_audit(
+                &confirmation.backend_audit,
+                self.landlock_compatibility,
+            )?;
         }
         let client = self.client.clone();
         // Adopt from a snapshot taken after the promotion: the replaced owner
@@ -4897,7 +4912,10 @@ mod tests {
         }
     }
 
-    async fn assert_remote_confirmation_rejected(confirmation: BoundaryConfirmation) {
+    async fn remote_confirmation(
+        confirmation: BoundaryConfirmation,
+        mode: LandlockCompatibilityWire,
+    ) -> (Result<ConfirmedBoundary, BackendError>, Arc<BoundaryClient>) {
         let certificate = test_certificate();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -4943,18 +4961,29 @@ mod tests {
             session_id: test_session_id(),
             resource_claims: std::collections::BTreeMap::new(),
             provisioning_evidence,
+            landlock_compatibility: mode,
             takeover: None,
         };
 
-        assert!(matches!(
-            Box::new(bound).confirm().await,
-            Err(BackendError::Confirm(_))
-        ));
+        let result = Box::new(bound).confirm().await;
+        server.abort();
+        (result, client)
+    }
+
+    async fn assert_remote_confirmation_rejected(
+        confirmation: BoundaryConfirmation,
+        mode: LandlockCompatibilityWire,
+    ) {
+        let (result, client) = remote_confirmation(confirmation, mode).await;
+        match result {
+            Err(BackendError::Confirm(_)) => {}
+            Err(other) => panic!("confirmation failed with an unexpected error: {other:?}"),
+            Ok(_) => panic!("confirmation was accepted but must be rejected"),
+        }
         assert!(
             !client.credential_monitor_started.load(Ordering::Acquire),
             "credential monitoring must start only after confirmation succeeds"
         );
-        server.abort();
     }
 
     #[tokio::test]
@@ -4965,7 +4994,59 @@ mod tests {
         audit.seccomp.notification_round_trip = false;
         confirmation.backend_audit = serde_json::to_value(audit).expect("encode test audit");
 
-        assert_remote_confirmation_rejected(confirmation).await;
+        assert_remote_confirmation_rejected(confirmation, LandlockCompatibilityWire::BestEffort)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn remote_confirm_rejects_unproven_hard_requirement_audit() {
+        // The host-side confirmation gate validates the audit against the
+        // bound policy's Landlock mode; a hard policy rejects an absent
+        // Landlock runtime, naming the measured state.
+        let mut confirmation = test_confirmation();
+        let mut audit: crate::boundary_protocol::NativeLinuxSandboxAuditEvidence =
+            serde_json::from_value(confirmation.backend_audit.clone()).expect("decode test audit");
+        audit.landlock_abi = 0;
+        audit.landlock_allow_deny = false;
+        confirmation.backend_audit = serde_json::to_value(audit).expect("encode test audit");
+
+        let (result, _client) =
+            remote_confirmation(confirmation, LandlockCompatibilityWire::HardRequirement).await;
+        match result {
+            Err(BackendError::Confirm(message)) => {
+                assert!(message.contains("hard_requirement"), "{message}");
+                assert!(message.contains("ABI v0"), "{message}");
+            }
+            Err(other) => panic!("confirmation failed with an unexpected error: {other:?}"),
+            Ok(_) => panic!("confirmation was accepted but must be rejected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_confirm_accepts_absent_landlock_audit_under_best_effort() {
+        // The same absent-Landlock audit admits a best_effort policy: the
+        // host-side gate accepts the measured state, and the sandbox records
+        // the reduced confinement as findings.
+        let mut confirmation = test_confirmation();
+        let mut audit: crate::boundary_protocol::NativeLinuxSandboxAuditEvidence =
+            serde_json::from_value(confirmation.backend_audit.clone()).expect("decode test audit");
+        audit.landlock_abi = 0;
+        audit.landlock_allow_deny = false;
+        confirmation.backend_audit = serde_json::to_value(audit).expect("encode test audit");
+
+        let (result, client) =
+            remote_confirmation(confirmation, LandlockCompatibilityWire::BestEffort).await;
+        match result {
+            Ok(_) => {}
+            Err(BackendError::Confirm(message)) => {
+                panic!("best_effort confirmation rejected the absent-Landlock audit: {message}")
+            }
+            Err(other) => panic!("confirmation failed with an unexpected error: {other:?}"),
+        }
+        assert!(
+            client.credential_monitor_started.load(Ordering::Acquire),
+            "a successful confirmation must start credential monitoring"
+        );
     }
 
     #[tokio::test]
@@ -4979,7 +5060,8 @@ mod tests {
             .expect("construct different test evidence");
         confirmation.provisioning_evidence_digest = different_fence.evidence_digest;
 
-        assert_remote_confirmation_rejected(confirmation).await;
+        assert_remote_confirmation_rejected(confirmation, LandlockCompatibilityWire::BestEffort)
+            .await;
     }
 
     #[test]

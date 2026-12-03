@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::Once;
 
 pub use landlock::require_abi as require_landlock_abi;
-pub use landlock::{LandlockReportFd, LandlockReportPipe};
+pub use landlock::{
+    LandlockAvailability, LandlockReportFd, LandlockReportPipe, probe_availability,
+};
 
 /// Opaque handle to a prepared-but-not-yet-enforced sandbox.
 /// Holds the Landlock ruleset with `PathFds` opened before child exec,
@@ -56,7 +58,10 @@ pub fn prepare_current_user(
 /// Prepare the mandatory capability-free filesystem baseline plus the
 /// optional user policy.
 ///
-/// The baseline is always a hard requirement. It grants access to each
+/// The baseline follows the policy's `landlock.compatibility`:
+/// `hard_requirement` fails the spawn when the baseline cannot be
+/// established, while `best_effort` records the reduced confinement and
+/// continues without it. When present, the baseline grants access to each
 /// top-level filesystem entry independently while deliberately omitting the
 /// driver-owned `/.openshell` hierarchy. Applying the user ruleset after the
 /// baseline intersects the two policies; it can narrow the baseline but can
@@ -65,10 +70,13 @@ pub fn prepare_capability_free(
     policy: &SandboxPolicy,
     workdir: Option<&str>,
 ) -> Result<PreparedSandbox> {
-    let baseline = landlock::prepare_capability_free_baseline()?;
+    let baseline = landlock::prepare_capability_free_baseline(policy)?;
     let user = landlock::prepare_current_user(policy, workdir)?;
     let seccomp = seccomp::prepare(policy)?;
-    let mut landlock = vec![baseline];
+    let mut landlock = Vec::new();
+    if let Some(baseline) = baseline {
+        landlock.push(baseline);
+    }
     landlock.extend(user);
     Ok(PreparedSandbox { landlock, seccomp })
 }
@@ -290,8 +298,8 @@ pub fn log_sandbox_readiness(policy: &SandboxPolicy, workdir: Option<&str>) {
         return;
     }
 
-    let availability = landlock::probe_availability();
-    if let landlock::LandlockAvailability::Available { abi } = &availability {
+    let availability = probe_availability();
+    if let LandlockAvailability::Available { abi } = &availability {
         openshell_ocsf::ocsf_emit!(
             openshell_ocsf::ConfigStateChangeBuilder::new(openshell_ocsf::ctx::ctx())
                 .severity(openshell_ocsf::SeverityId::Informational)
@@ -481,7 +489,7 @@ mod tests {
     fn fresh_process_enforce_emits_the_detection_finding() {
         const CHILD_MARKER: &str = "OPENSHELL_TEST_FRESH_ENFORCE_FINDING_CHILD";
         if !matches!(
-            landlock::probe_availability(),
+            probe_availability(),
             LandlockAvailability::Available { abi } if abi >= 3
         ) {
             eprintln!("skipping: Landlock unavailable or ABI < 3 on this host");

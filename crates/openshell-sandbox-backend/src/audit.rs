@@ -5,22 +5,26 @@
 
 use openshell_isolation_interface::contract::BackendError;
 
-/// Validate the built-in Linux backend's measured enforcement state.
-pub fn validate_native_linux_audit(evidence: &serde_json::Value) -> Result<(), BackendError> {
+/// Validate the built-in Linux backend's measured enforcement state for the
+/// bound policy's Landlock compatibility mode.
+pub fn validate_native_linux_audit(
+    evidence: &serde_json::Value,
+    landlock: crate::boundary_protocol::LandlockCompatibilityWire,
+) -> Result<(), BackendError> {
     let audit: crate::boundary_protocol::NativeLinuxSandboxAuditEvidence =
         serde_json::from_value(evidence.clone()).map_err(|error| {
             BackendError::Confirm(format!("decode Linux sandbox audit evidence: {error}"))
         })?;
-    audit.validate()
+    audit.validate(landlock)
 }
 
 #[cfg(test)]
 mod tests {
     use super::validate_native_linux_audit;
+    use crate::boundary_protocol::LandlockCompatibilityWire;
 
-    #[test]
-    fn default_validator_accepts_complete_linux_evidence() {
-        let evidence = serde_json::json!({
+    fn complete_evidence() -> serde_json::Value {
+        serde_json::json!({
                 "capabilities": {"inheritable": 0, "permitted": 0, "effective": 0,
                     "bounding": 0, "ambient": 0},
                 "no_new_privileges": true, "sandbox_dumpable": false,
@@ -37,18 +41,72 @@ mod tests {
                 "udp_dns_round_trip": true, "tcp_dns_round_trip": true,
                 "tcp_allow_round_trip": true, "tcp_deny_round_trip": true,
                 "socket_loopback_confinement": true
-        });
-        validate_native_linux_audit(&evidence).unwrap();
+        })
+    }
+
+    #[test]
+    fn default_validator_accepts_complete_linux_evidence() {
+        let evidence = complete_evidence();
+        for mode in [
+            LandlockCompatibilityWire::HardRequirement,
+            LandlockCompatibilityWire::BestEffort,
+        ] {
+            validate_native_linux_audit(&evidence, mode).unwrap();
+        }
         let mut incomplete = evidence;
         incomplete["no_new_privileges"] = false.into();
-        assert!(validate_native_linux_audit(&incomplete).is_err());
+        assert!(
+            validate_native_linux_audit(&incomplete, LandlockCompatibilityWire::HardRequirement)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn default_validator_checks_landlock_against_the_compatibility_mode() {
+        // Absent Landlock (ABI 0, probe not run) is admissible under
+        // best_effort only.
+        let mut absent = complete_evidence();
+        absent["landlock_abi"] = 0.into();
+        absent["landlock_allow_deny"] = false.into();
+        validate_native_linux_audit(&absent, LandlockCompatibilityWire::BestEffort).unwrap();
+        assert!(
+            validate_native_linux_audit(&absent, LandlockCompatibilityWire::HardRequirement)
+                .is_err()
+        );
+
+        // A measured older ABI (e.g. v1 under gVisor) is measured, not
+        // proven: best_effort accepts it, hard_requirement does not.
+        let mut older = complete_evidence();
+        older["landlock_abi"] = 1.into();
+        older["landlock_allow_deny"] = false.into();
+        validate_native_linux_audit(&older, LandlockCompatibilityWire::BestEffort).unwrap();
+        assert!(
+            validate_native_linux_audit(&older, LandlockCompatibilityWire::HardRequirement)
+                .is_err()
+        );
+
+        // An ABI at or above the floor without a passing probe is rejected in
+        // either mode.
+        let mut unproven = complete_evidence();
+        unproven["landlock_abi"] = 4.into();
+        unproven["landlock_allow_deny"] = false.into();
+        assert!(
+            validate_native_linux_audit(&unproven, LandlockCompatibilityWire::HardRequirement)
+                .is_err()
+        );
+        assert!(
+            validate_native_linux_audit(&unproven, LandlockCompatibilityWire::BestEffort).is_err()
+        );
     }
 
     #[test]
     fn default_validator_rejects_unknown_platform_and_incomplete_evidence() {
         for platform in ["windows_mxc", "unknown", "linux"] {
             let evidence = serde_json::json!({"platform": platform, "evidence": {}});
-            assert!(validate_native_linux_audit(&evidence).is_err());
+            assert!(
+                validate_native_linux_audit(&evidence, LandlockCompatibilityWire::HardRequirement)
+                    .is_err()
+            );
         }
     }
 }

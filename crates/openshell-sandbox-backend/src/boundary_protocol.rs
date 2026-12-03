@@ -97,6 +97,18 @@ pub struct SeccompEvidence {
     pub task_memory_read: bool,
 }
 
+/// Lowest Landlock ABI at which the same-UID self-protection baseline can
+/// be established.
+///
+/// ABI v3 (Linux 6.2+) adds pathname truncation, which the baseline must
+/// cover. `hard_requirement` policies require this floor with a passing
+/// behavioral allow/deny probe. `best_effort` policies accept a measured ABI
+/// below it — including the absent state, reported as ABI 0 — together with
+/// the sandbox-side reduced-confinement record, but still require the probe
+/// when the measured ABI reaches the floor: a runtime claiming v3 or higher
+/// must prove that it actually denies.
+pub const REQUIRED_LANDLOCK_ABI: u32 = 3;
+
 /// Mechanism-specific audit evidence for the native Linux sandbox adapter.
 ///
 /// This schema belongs to this backend rather than the generic isolation
@@ -116,7 +128,13 @@ pub struct NativeLinuxSandboxAuditEvidence {
     pub native_architecture: String,
     pub kernel_release: String,
     pub seccomp: SeccompEvidence,
+    /// Measured Landlock ABI from the `landlock_create_ruleset(VERSION)`
+    /// probe; `0` is the absent state (not implemented, not enabled,
+    /// blocked, or an unrecognized probe error).
     pub landlock_abi: u32,
+    /// Whether the behavioral allow/deny probe passed. The probe runs only
+    /// when the measured ABI reaches [`REQUIRED_LANDLOCK_ABI`]; below it the
+    /// v3 ruleset cannot be built, so the state is measured but not proven.
     pub landlock_allow_deny: bool,
     pub udp_dns_round_trip: bool,
     pub tcp_dns_round_trip: bool,
@@ -129,9 +147,19 @@ pub struct NativeLinuxSandboxAuditEvidence {
 }
 
 impl NativeLinuxSandboxAuditEvidence {
-    /// Validate the complete mechanism-specific posture required by this backend.
-    pub fn validate(&self) -> Result<(), BackendError> {
-        let complete = self.capabilities.is_empty()
+    /// Validate the complete mechanism-specific posture required by this
+    /// backend for the bound policy's Landlock compatibility mode.
+    ///
+    /// `hard_requirement` requires the full Landlock posture: a measured ABI
+    /// at or above [`REQUIRED_LANDLOCK_ABI`] with a passing behavioral
+    /// allow/deny probe. `best_effort` accepts the measured state: a passing
+    /// probe at any ABI, or an ABI below the floor (including absent,
+    /// reported as 0) where the baseline cannot be built or proven — the
+    /// sandbox emits the reduced-confinement finding instead. A measured ABI
+    /// at or above the floor without a passing probe is rejected in either
+    /// mode.
+    pub fn validate(&self, landlock: LandlockCompatibilityWire) -> Result<(), BackendError> {
+        let posture = self.capabilities.is_empty()
             && self.no_new_privileges
             && !self.sandbox_dumpable
             && self.child_dumpable
@@ -145,20 +173,36 @@ impl NativeLinuxSandboxAuditEvidence {
             && self.seccomp.retained_socket_operation
             && self.seccomp.proc_fd_identity
             && self.seccomp.task_memory_read
-            && self.landlock_abi >= 3
-            && self.landlock_allow_deny
             && self.udp_dns_round_trip
             && self.tcp_dns_round_trip
             && self.tcp_allow_round_trip
             && self.tcp_deny_round_trip
             && self.socket_loopback_confinement;
-        if complete {
-            Ok(())
-        } else {
-            Err(BackendError::Confirm(
-                "native Linux sandbox audit evidence is incomplete".to_string(),
-            ))
+        let landlock_proven =
+            self.landlock_abi >= REQUIRED_LANDLOCK_ABI && self.landlock_allow_deny;
+        let landlock_accepted = match landlock {
+            LandlockCompatibilityWire::HardRequirement => landlock_proven,
+            LandlockCompatibilityWire::BestEffort => {
+                self.landlock_allow_deny || self.landlock_abi < REQUIRED_LANDLOCK_ABI
+            }
+        };
+        if posture && landlock_accepted {
+            return Ok(());
         }
+        let message = match (posture, landlock_accepted, landlock) {
+            (true, false, LandlockCompatibilityWire::HardRequirement) => format!(
+                "hard_requirement requires Landlock ABI v{REQUIRED_LANDLOCK_ABI} or newer \
+                 with a passing behavioral allow/deny probe; this evidence reports ABI \
+                 v{} with the allow/deny probe passed: {}",
+                self.landlock_abi, self.landlock_allow_deny
+            ),
+            (true, false, LandlockCompatibilityWire::BestEffort) => format!(
+                "best_effort Landlock evidence reports measured ABI v{} at or above the v{REQUIRED_LANDLOCK_ABI} floor without a passing behavioral allow/deny probe",
+                self.landlock_abi
+            ),
+            _ => "native Linux sandbox audit evidence is incomplete".to_string(),
+        };
+        Err(BackendError::Confirm(message))
     }
 }
 
@@ -1656,14 +1700,80 @@ mod tests {
     fn native_linux_audit_evidence_rejects_mechanism_failure() {
         let mut audit = complete_audit_evidence();
         audit.seccomp.addfd_send = false;
-        assert!(audit.validate().is_err());
+        assert!(
+            audit
+                .validate(LandlockCompatibilityWire::HardRequirement)
+                .is_err()
+        );
     }
 
     #[test]
     fn audit_evidence_requires_socket_loopback_confinement() {
         let mut audit = complete_audit_evidence();
         audit.socket_loopback_confinement = false;
-        assert!(audit.validate().is_err());
+        assert!(
+            audit
+                .validate(LandlockCompatibilityWire::BestEffort)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn audit_evidence_landlock_gate_follows_the_compatibility_mode() {
+        let complete = complete_audit_evidence();
+        for mode in [
+            LandlockCompatibilityWire::HardRequirement,
+            LandlockCompatibilityWire::BestEffort,
+        ] {
+            assert!(complete.validate(mode).is_ok());
+        }
+
+        let mut absent = complete_audit_evidence();
+        absent.landlock_abi = 0;
+        absent.landlock_allow_deny = false;
+        // The absent state is admissible under best_effort only.
+        assert!(
+            absent
+                .validate(LandlockCompatibilityWire::BestEffort)
+                .is_ok()
+        );
+        assert!(
+            absent
+                .validate(LandlockCompatibilityWire::HardRequirement)
+                .is_err()
+        );
+
+        // A measured ABI below the floor is measured, not proven: admissible
+        // under best_effort, rejected under hard_requirement.
+        let mut older = complete_audit_evidence();
+        older.landlock_abi = 1;
+        older.landlock_allow_deny = false;
+        assert!(
+            older
+                .validate(LandlockCompatibilityWire::BestEffort)
+                .is_ok()
+        );
+        assert!(
+            older
+                .validate(LandlockCompatibilityWire::HardRequirement)
+                .is_err()
+        );
+
+        // An ABI at or above the floor without a passing probe is rejected in
+        // either mode: claiming v3 or higher must be proven.
+        let mut unproven = complete_audit_evidence();
+        unproven.landlock_abi = 6;
+        unproven.landlock_allow_deny = false;
+        assert!(
+            unproven
+                .validate(LandlockCompatibilityWire::HardRequirement)
+                .is_err()
+        );
+        assert!(
+            unproven
+                .validate(LandlockCompatibilityWire::BestEffort)
+                .is_err()
+        );
     }
 
     #[test]
